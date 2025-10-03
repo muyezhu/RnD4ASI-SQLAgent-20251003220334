@@ -1,14 +1,17 @@
 import unittest
 import os
 import sys
+import io
 import pandas as pd
+import duckdb
 from unittest.mock import patch, MagicMock, mock_open
 
 # Add the parent directory (project root) to the Python path
 # to allow imports from the 'app' module.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from app.backend.app import app, execute_duckdb_query # Import Flask app and helper
+import app.backend.app as backend_app_module
+from app.backend.app import app, execute_duckdb_query, execute_python_pandas_code
 
 # Global variable to store the path to the test data directory
 TEST_DATA_DIR = os.path.join(os.path.dirname(__file__), 'test_data')
@@ -39,7 +42,10 @@ class TestApp(unittest.TestCase):
             'value': [10.0, 20.5, 30.1]
         })
         self.sample_df.to_csv(self.csv_file_path, index=False)
-        self.sample_df.to_parquet(self.parquet_file_path, index=False)
+        conn = duckdb.connect()
+        conn.register('sample_df', self.sample_df)
+        conn.execute("COPY sample_df TO ? (FORMAT 'parquet')", [self.parquet_file_path])
+        conn.close()
         
         # Create a dummy SQLite file with a table
         import sqlite3
@@ -98,8 +104,24 @@ class TestApp(unittest.TestCase):
         df, error = execute_duckdb_query("SELECT * FROM non_existent_table", self.sqlite_file_path, "non_existent_table")
         self.assertIsNotNone(error)
         self.assertIsNone(df)
-        # DuckDB's error might vary, but it should indicate a catalog error or similar
-        self.assertTrue("Catalog Error" in error or "no such table" in error.lower())
+        self.assertIn("SQLite execution error", error)
+        self.assertIn("no such table", error.lower())
+
+
+    def test_execute_python_pandas_code_success(self):
+        python_code = "active_df = active_df[active_df['value'] > 15]"
+        df, error = execute_python_pandas_code(python_code, self.csv_file_path, "sample_table")
+        self.assertIsNone(error)
+        self.assertIsNotNone(df)
+        self.assertEqual(len(df), 2)
+        self.assertListEqual(df['name'].tolist(), ['Bob', 'Charlie'])
+
+    def test_execute_python_pandas_code_error(self):
+        python_code = "active_df = active_df[active_df['missing'] > 0]"
+        df, error = execute_python_pandas_code(python_code, self.csv_file_path, "sample_table")
+        self.assertIsNone(df)
+        self.assertIsNotNone(error)
+        self.assertIn("Python execution error", error)
 
 
     # --- Test File Upload (/upload) ---
@@ -164,22 +186,61 @@ class TestApp(unittest.TestCase):
                 response = self.app.post('/upload',
                                      content_type='multipart/form-data',
                                      data={'file': (io.BytesIO(mock_file_content.encode('utf-8')), 'malformed.csv')})
-        
+
         self.assertEqual(response.status_code, 500)
         json_data = response.get_json()
         self.assertIn('Error processing CSV file', json_data['error'])
+
+    @patch('app.backend.app.pd.read_parquet')
+    def test_upload_parquet_successful(self, mock_read_parquet):
+        mock_df = pd.DataFrame({
+            'int_col': pd.Series([1, 2, 3], dtype='int64'),
+            'float_col': pd.Series([1.5, 2.5, 3.5], dtype='float64'),
+            'bool_col': pd.Series([True, False, True], dtype='bool'),
+            'date_col': pd.date_range('2020-01-01', periods=3)
+        })
+        mock_read_parquet.return_value = mock_df
+
+        response = self.app.post('/upload',
+                                 content_type='multipart/form-data',
+                                 data={'file': (io.BytesIO(b'parquet-bytes'), 'sample.parquet')})
+
+        self.assertEqual(response.status_code, 200)
+        json_data = response.get_json()
+        self.assertEqual(json_data['message'], 'File uploaded successfully')
+        self.assertEqual(json_data['metadata']['table_name'], 'sample')
+        returned_columns = {col['name']: col['type'] for col in json_data['metadata']['columns']}
+        self.assertEqual(returned_columns['int_col'], 'INTEGER')
+        self.assertEqual(returned_columns['float_col'], 'REAL')
+        self.assertEqual(returned_columns['bool_col'], 'BOOLEAN')
+        self.assertEqual(returned_columns['date_col'], 'TIMESTAMP')
+
+    def test_upload_sqlite_successful(self):
+        with open(self.sqlite_file_path, 'rb') as sqlite_file:
+            response = self.app.post('/upload',
+                                     content_type='multipart/form-data',
+                                     data={'file': (sqlite_file, 'sample.sqlite')})
+
+        self.assertEqual(response.status_code, 200)
+        json_data = response.get_json()
+        self.assertEqual(json_data['message'], 'File uploaded successfully')
+        self.assertEqual(json_data['metadata']['table_name'], 'sample_table')
+        returned_columns = {col['name']: col['type'] for col in json_data['metadata']['columns']}
+        self.assertEqual(returned_columns['id'], 'INTEGER')
+        self.assertEqual(returned_columns['name'], 'TEXT')
+        self.assertEqual(returned_columns['value'], 'REAL')
 
     # --- Test LLM Prompt Construction (mocking OpenAI API) ---
     @patch('app.backend.app.openai.Completion.create')
     def test_prompt_construction_sql_generation(self, mock_openai_completion):
         # Set up necessary global variables in app.backend.app that handle_query uses
-        app.backend.app.current_metadata = {
+        backend_app_module.current_metadata = {
             'table_name': 'test_table',
             'columns': [{'name': 'id', 'type': 'INTEGER'}, {'name': 'data', 'type': 'TEXT'}]
         }
-        app.backend.app.current_uploaded_filepath = self.csv_file_path # Needs a valid path for execute_duckdb_query
-        app.backend.app.current_uploaded_filename = "sample.csv"
-        app.backend.app.OPENAI_API_KEY = "fake_key" # Ensure API is "configured"
+        backend_app_module.current_uploaded_filepath = self.csv_file_path # Needs a valid path for execute_duckdb_query
+        backend_app_module.current_uploaded_filename = "sample.csv"
+        backend_app_module.OPENAI_API_KEY = "fake_key" # Ensure API is "configured"
 
         # Mock the LLM response for SQL generation
         mock_openai_completion.return_value = MagicMock(choices=[MagicMock(text="SELECT * FROM test_table WHERE id = 1;")])
@@ -187,7 +248,7 @@ class TestApp(unittest.TestCase):
         # Call the /query endpoint
         self.app.post('/query', json={
             'naturalLanguageQuery': 'Find data for ID 1',
-            'metadata': app.backend.app.current_metadata # Send metadata as UI would
+            'metadata': backend_app_module.current_metadata # Send metadata as UI would
         })
 
         # Check that openai.Completion.create was called
@@ -205,19 +266,19 @@ class TestApp(unittest.TestCase):
         self.assertIn("SQL Query:", actual_prompt)
         
         # Reset global OPENAI_API_KEY if it was set for this test
-        app.backend.app.OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+        backend_app_module.OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 
 
     @patch('app.backend.app.openai.Completion.create')
     @patch('app.backend.app.execute_duckdb_query') # Mock duckdb execution to simulate failure
     def test_prompt_construction_reflection(self, mock_execute_duckdb, mock_openai_completion):
-        app.backend.app.current_metadata = {
+        backend_app_module.current_metadata = {
             'table_name': 'reflect_table',
             'columns': [{'name': 'col', 'type': 'TEXT'}]
         }
-        app.backend.app.current_uploaded_filepath = self.csv_file_path 
-        app.backend.app.current_uploaded_filename = "sample.csv"
-        app.backend.app.OPENAI_API_KEY = "fake_key"
+        backend_app_module.current_uploaded_filepath = self.csv_file_path
+        backend_app_module.current_uploaded_filename = "sample.csv"
+        backend_app_module.OPENAI_API_KEY = "fake_key"
 
         # Simulate initial SQL generation
         mock_openai_completion.side_effect = [
@@ -232,7 +293,7 @@ class TestApp(unittest.TestCase):
 
         self.app.post('/query', json={
             'naturalLanguageQuery': 'Get the column',
-            'metadata': app.backend.app.current_metadata
+            'metadata': backend_app_module.current_metadata
         })
 
         self.assertEqual(mock_openai_completion.call_count, 2) # SQL gen + Reflection
@@ -249,19 +310,19 @@ class TestApp(unittest.TestCase):
         self.assertIn("Error Message: DuckDB SQL execution error: no such column: fail_col", reflection_prompt)
         self.assertIn("Corrected SQL Query:", reflection_prompt)
         
-        app.backend.app.OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+        backend_app_module.OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 
 
     @patch('app.backend.app.openai.Completion.create')
     @patch('app.backend.app.execute_duckdb_query')
     def test_prompt_construction_summary(self, mock_execute_duckdb, mock_openai_completion):
-        app.backend.app.current_metadata = {
+        backend_app_module.current_metadata = {
             'table_name': 'summary_table',
             'columns': [{'name': 'data', 'type': 'TEXT'}]
         }
-        app.backend.app.current_uploaded_filepath = self.csv_file_path
-        app.backend.app.current_uploaded_filename = "sample.csv"
-        app.backend.app.OPENAI_API_KEY = "fake_key"
+        backend_app_module.current_uploaded_filepath = self.csv_file_path
+        backend_app_module.current_uploaded_filename = "sample.csv"
+        backend_app_module.OPENAI_API_KEY = "fake_key"
 
         # Simulate SQL generation and successful execution
         mock_openai_completion.side_effect = [
@@ -273,7 +334,7 @@ class TestApp(unittest.TestCase):
 
         self.app.post('/query', json={
             'naturalLanguageQuery': 'Summarize the data',
-            'metadata': app.backend.app.current_metadata
+            'metadata': backend_app_module.current_metadata
         })
 
         self.assertEqual(mock_openai_completion.call_count, 2) # SQL gen + Summary
@@ -289,13 +350,13 @@ class TestApp(unittest.TestCase):
         self.assertIn("result2", summary_prompt)
         self.assertIn("Natural Language Answer:", summary_prompt)
 
-        app.backend.app.OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+        backend_app_module.OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 
 
     # --- Test Plotting (/plot_data) ---
     def test_plot_data_successful(self):
         # Pre-populate the last_successful_df in the app's context
-        app.backend.app.last_successful_df = pd.DataFrame({'x': [1, 2, 3], 'y': [4, 5, 6]})
+        backend_app_module.last_successful_df = pd.DataFrame({'x': [1, 2, 3], 'y': [4, 5, 6]})
         
         response = self.app.post('/plot_data')
         self.assertEqual(response.status_code, 200)
@@ -304,7 +365,7 @@ class TestApp(unittest.TestCase):
         self.assertTrue(json_data['plot_image'].startswith('data:image/png;base64,'))
 
     def test_plot_data_no_data(self):
-        app.backend.app.last_successful_df = None
+        backend_app_module.last_successful_df = None
         response = self.app.post('/plot_data')
         self.assertEqual(response.status_code, 400)
         json_data = response.get_json()
@@ -312,7 +373,7 @@ class TestApp(unittest.TestCase):
 
     def test_plot_data_unsuitable_data(self):
         # E.g. DataFrame with only non-numeric data for some plot types, or empty after filtering
-        app.backend.app.last_successful_df = pd.DataFrame({'text_col': ['a', 'b', 'c']})
+        backend_app_module.last_successful_df = pd.DataFrame({'text_col': ['a', 'b', 'c']})
         response = self.app.post('/plot_data')
         self.assertEqual(response.status_code, 400) # Should fail as no numeric data
         json_data = response.get_json()

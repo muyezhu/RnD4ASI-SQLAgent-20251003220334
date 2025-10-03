@@ -2,6 +2,7 @@ from flask import Flask, render_template, request, jsonify
 import os
 from dotenv import load_dotenv
 import pandas as pd
+import numpy as np
 import openai
 import duckdb
 import matplotlib
@@ -12,6 +13,7 @@ import base64
 import subprocess
 import json
 import tempfile
+import sqlite3
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '.env')) # Load from project root
 
@@ -78,38 +80,41 @@ def execute_duckdb_query(sql_query: str, file_path: str, table_name: str):
         
     file_ext = file_path.rsplit('.', 1)[1].lower()
 
+    if not os.path.exists(file_path):
+        return None, f"Data file not found: {file_path}"
+
     try:
         if file_ext == 'sqlite':
-            # For SQLite, connect directly to the file. DuckDB handles this.
-            # The table_name parameter is crucial here as it refers to the table within the SQLite DB.
-            con = duckdb.connect(database=file_path, read_only=True) # Read-only is safer for existing SQLite DBs
+            if not table_name:
+                return None, "Table name is required for SQLite queries."
+            conn = sqlite3.connect(file_path)
+            try:
+                result_df = pd.read_sql_query(sql_query, conn)
+            finally:
+                conn.close()
         else:
             # For CSV/Parquet, use an in-memory DuckDB and load the file.
             con = duckdb.connect(database=':memory:', read_only=False)
             if file_ext == 'csv':
-                # DuckDB uses the filename (without extension) as table name by default if not specified
-                # Or we can explicitly name it using the table_name parameter
                 con.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM read_csv_auto('{file_path}')")
             elif file_ext == 'parquet':
                 con.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM read_parquet('{file_path}')")
             else:
                 return None, f"Unsupported file type for querying: {file_ext}"
-        
-        result_df = con.execute(sql_query).fetchdf()
-        con.close()
+
+            result_df = con.execute(sql_query).fetchdf()
+            con.close()
         return result_df, None # Success
     except duckdb.Error as e:
-        # Attempt to close connection if it was opened
         try:
             if 'con' in locals() and con:
                 con.close()
         except Exception:
-            pass # Ignore errors during close on error
+            pass
         return None, f"DuckDB SQL execution error: {str(e)}"
-    except FileNotFoundError:
-        return None, f"Data file not found: {file_path}"
+    except sqlite3.Error as e:
+        return None, f"SQLite execution error: {str(e)}"
     except Exception as e:
-        # Attempt to close connection
         try:
             if 'con' in locals() and con:
                 con.close()
@@ -251,6 +256,87 @@ def execute_r_script(r_code_string: str, rdata_file_path: str, target_object_nam
                  print(f"Warning: Could not delete temporary CSV file {temp_csv_path}: {e_clean_csv}")
 
 
+def load_dataframe_for_python(file_path: str, table_name: str | None) -> tuple[pd.DataFrame | None, str | None]:
+    """Load structured data into a pandas DataFrame for Python execution."""
+    if not file_path:
+        return None, "File path is missing."
+
+    file_ext = file_path.rsplit('.', 1)[1].lower()
+
+    try:
+        if file_ext == 'csv':
+            df = pd.read_csv(file_path)
+        elif file_ext == 'parquet':
+            df = pd.read_parquet(file_path)
+        elif file_ext == 'sqlite':
+            if not table_name:
+                return None, "Table name is required for SQLite files."
+            conn = sqlite3.connect(file_path)
+            try:
+                df = pd.read_sql_query(f"SELECT * FROM {table_name}", conn)
+            finally:
+                conn.close()
+        else:
+            return None, f"Unsupported file type for Python pandas execution: {file_ext}"
+        return df, None
+    except FileNotFoundError:
+        return None, f"Data file not found: {file_path}"
+    except Exception as e:
+        return None, f"Error loading data for Python execution: {str(e)}"
+
+
+def execute_python_pandas_code(python_code_string: str, data_file_path: str, table_name: str | None) -> tuple[pd.DataFrame | None, str | None]:
+    """Executes Python pandas code against the uploaded dataset."""
+    df, load_error = load_dataframe_for_python(data_file_path, table_name)
+    if load_error:
+        return None, load_error
+
+    local_namespace = {
+        'active_df': df,
+        'pd': pd,
+        'pandas': pd,
+        'np': np
+    }
+
+    safe_builtins = {
+        'len': len,
+        'range': range,
+        'min': min,
+        'max': max,
+        'sum': sum,
+        'abs': abs,
+        'round': round,
+        'sorted': sorted,
+        'enumerate': enumerate,
+        'zip': zip,
+        'map': map,
+        'filter': filter,
+        'list': list,
+        'dict': dict,
+        'set': set,
+        'float': float,
+        'int': int,
+        'str': str,
+        'bool': bool,
+        'any': any,
+        'all': all
+    }
+
+    try:
+        exec(python_code_string, {'__builtins__': safe_builtins}, local_namespace)
+    except Exception as e:
+        return None, f"Python execution error: {str(e)}"
+
+    if 'active_df' not in local_namespace:
+        return None, "The Python code did not produce an 'active_df' object."
+
+    result_df = local_namespace['active_df']
+    if not isinstance(result_df, pd.DataFrame):
+        return None, "The Python code must assign a pandas DataFrame to 'active_df'."
+
+    return result_df, None
+
+
 @app.route('/')
 def index():
     return render_template('index.html')
@@ -273,7 +359,9 @@ def upload_file():
         current_metadata = None
 
         metadata_inferred = {}
-        if filename.rsplit('.', 1)[1].lower() == 'csv':
+        file_extension = filename.rsplit('.', 1)[1].lower()
+
+        if file_extension == 'csv':
             try:
                 df = pd.read_csv(filepath, nrows=100)
                 metadata_inferred['table_name'] = filename.rsplit('.', 1)[0]
@@ -299,13 +387,61 @@ def upload_file():
                     except Exception: # Broad exception for various conversion/type issues
                         pass # Keep as TEXT
                     metadata_inferred['columns'].append({'name': column, 'type': col_type})
-                
+
                 current_metadata = metadata_inferred # Store inferred metadata
                 return jsonify({'message': 'File uploaded successfully', 'metadata': metadata_inferred}), 200
             except Exception as e:
                 return jsonify({'error': f'Error processing CSV file: {str(e)}'}), 500
-        
-        elif filename.rsplit('.', 1)[1].lower() in ['rdata', 'rda']:
+
+        elif file_extension == 'parquet':
+            try:
+                df = pd.read_parquet(filepath)
+                metadata_inferred['table_name'] = filename.rsplit('.', 1)[0]
+                metadata_inferred['columns'] = []
+                for column in df.columns:
+                    dtype = df[column].dtype
+                    if pd.api.types.is_integer_dtype(dtype):
+                        col_type = 'INTEGER'
+                    elif pd.api.types.is_float_dtype(dtype):
+                        col_type = 'REAL'
+                    elif pd.api.types.is_bool_dtype(dtype):
+                        col_type = 'BOOLEAN'
+                    elif pd.api.types.is_datetime64_any_dtype(dtype):
+                        col_type = 'TIMESTAMP'
+                    else:
+                        col_type = 'TEXT'
+                    metadata_inferred['columns'].append({'name': column, 'type': col_type})
+
+                current_metadata = metadata_inferred
+                return jsonify({'message': 'File uploaded successfully', 'metadata': metadata_inferred}), 200
+            except Exception as e:
+                return jsonify({'error': f'Error processing Parquet file: {str(e)}'}), 500
+
+        elif file_extension == 'sqlite':
+            try:
+                with sqlite3.connect(filepath) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                    table_row = cursor.fetchone()
+                    if not table_row:
+                        return jsonify({'error': 'No tables found in SQLite database.'}), 400
+
+                    table_name = table_row[0]
+                    cursor.execute(f"PRAGMA table_info('{table_name}')")
+                    columns_info = cursor.fetchall()
+                metadata_inferred['table_name'] = table_name
+                metadata_inferred['columns'] = []
+                for col in columns_info:
+                    col_name = col[1]
+                    col_type = col[2].upper() if col[2] else 'TEXT'
+                    metadata_inferred['columns'].append({'name': col_name, 'type': col_type})
+
+                current_metadata = metadata_inferred
+                return jsonify({'message': 'File uploaded successfully', 'metadata': metadata_inferred}), 200
+            except Exception as e:
+                return jsonify({'error': f'Error processing SQLite file: {str(e)}'}), 500
+
+        elif file_extension in ['rdata', 'rda']:
             try:
                 # R script to extract metadata
                 r_script = f"""
@@ -416,11 +552,13 @@ def handle_query():
     # Initialize variables
     sql_query = ""
     r_code_generated = ""
+    python_code_generated = ""
     executed_query_text = ""
     results_df = None
     error_message = None
     results_json = []
     nl_summary = "Could not generate natural language summary." # Default
+    execution_descriptor = "code"
 
     if not natural_language_query:
         return jsonify({'error': 'No natural language query provided.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
@@ -428,7 +566,7 @@ def handle_query():
     if not current_uploaded_filepath:
          return jsonify({'error': 'No file has been uploaded yet or file context lost.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
 
-    # Determine table name for the query (common for both SQL and R)
+    # Determine table name for the query (common for SQL, R, and Python agents)
     # For R, this is the object name within the Rdata file.
     table_name_for_query = metadata_for_prompt.get('table_name') if metadata_for_prompt else None
     if not table_name_for_query and current_uploaded_filename: # Fallback to filename if not in metadata
@@ -437,10 +575,11 @@ def handle_query():
     if not table_name_for_query:
         return jsonify({'error': 'Could not determine table name for query.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
 
-    # Prerequisite check for column metadata (common for both SQL and R, unless SQLite for SQL)
-    # For R, column metadata is essential for the prompt.
+    # Prerequisite check for column metadata (required for R and Python agents, and for SQL unless SQLite embeds schema)
+    # For R and Python, column metadata is essential for the prompt.
     is_sqlite = current_uploaded_filename.rsplit('.', 1)[1].lower() == 'sqlite'
-    if not is_sqlite or agent_type == 'r_datatable': # For R, always need metadata. For SQL, need if not SQLite.
+    metadata_required = agent_type in ['r_datatable', 'python_pandas'] or not is_sqlite
+    if metadata_required:
         if not metadata_for_prompt or not metadata_for_prompt.get('columns'):
             return jsonify({'error': 'Column metadata is missing or not provided. Please ensure metadata is processed or provided.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
 
@@ -450,6 +589,7 @@ def handle_query():
             return jsonify({'error': 'AZURE_DEPLOYMENT_NAME environment variable not set for Azure OpenAI.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 500
 
         if agent_type == 'sql':
+            execution_descriptor = 'SQL query'
             # --- SQL Agent Logic ---
             prompt_parts = [
                 "Given the table schema below and the user question, generate a valid SQL query to answer the question."
@@ -522,6 +662,7 @@ def handle_query():
             # If error_message is still present, it will be handled before summarization
 
         elif agent_type == 'r_datatable':
+            execution_descriptor = 'R data.table code'
             # --- R data.table Agent Logic ---
             # Prerequisite check (already done for columns, table_name_for_query is R object name)
 
@@ -588,6 +729,73 @@ def handle_query():
                 print(f"Attempting corrected R code: {r_code_generated}")
                 results_df, error_message = execute_r_script(r_code_generated, current_uploaded_filepath, table_name_for_query)
 
+        elif agent_type == 'python_pandas':
+            execution_descriptor = 'Python pandas code'
+            python_prompt_parts = [
+                "You are a Python data analysis assistant.",
+                "Generate Python code that uses pandas (imported as pd) and optionally numpy (imported as np) to answer the user's question.",
+                "The dataset is already loaded into a pandas DataFrame named `active_df`.",
+                f"Data source name: {table_name_for_query}",
+                "Columns in `active_df`:"
+            ]
+            for column in metadata_for_prompt['columns']:
+                python_prompt_parts.append(f"- {column['name']} (type: {column['type']})")
+
+            python_prompt_parts.extend([
+                f"\nUser Question: {natural_language_query}",
+                "Generate only the Python code that operates on `active_df` and assigns the final result back to `active_df`.",
+                "Do not read files from disk or print output.",
+                "Python pandas Code:"
+            ])
+            python_prompt = "\n".join(python_prompt_parts)
+
+            if openai.api_type == "azure":
+                response = openai.Completion.create(engine=deployment_name, prompt=python_prompt, max_tokens=250, temperature=0.1)
+            else:
+                response = openai.Completion.create(model="text-davinci-003", prompt=python_prompt, max_tokens=250, temperature=0.1)
+
+            python_code_generated = response.choices[0].text.strip()
+            executed_query_text = python_code_generated
+            if not python_code_generated:
+                error_message = 'LLM did not return Python code.'
+                return jsonify({'error': error_message, 'executed_query_text': executed_query_text, 'results': None, 'natural_language_response': None}), 500
+
+            results_df, error_message = execute_python_pandas_code(python_code_generated, current_uploaded_filepath, table_name_for_query)
+
+            if error_message:
+                print(f"Initial Python code failed: {python_code_generated}. Error: {error_message}. Attempting correction...")
+                python_correction_prompt_parts = [
+                    "The following Python pandas code resulted in an error. Please correct it.",
+                    "The dataset is available as a pandas DataFrame named `active_df`.",
+                    f"Original Question: {natural_language_query}",
+                    "Columns in `active_df`:"
+                ]
+                for column in metadata_for_prompt['columns']:
+                    python_correction_prompt_parts.append(f"- {column['name']} (type: {column['type']})")
+
+                python_correction_prompt_parts.extend([
+                    "Failed Python Code:",
+                    python_code_generated,
+                    f"Error Message: {error_message}",
+                    "Corrected Python pandas code (assign the result to active_df without printing):"
+                ])
+                python_correction_prompt = "\n".join(python_correction_prompt_parts)
+
+                if openai.api_type == "azure":
+                    python_correction_response = openai.Completion.create(engine=deployment_name, prompt=python_correction_prompt, max_tokens=300, temperature=0.15)
+                else:
+                    python_correction_response = openai.Completion.create(model="text-davinci-003", prompt=python_correction_prompt, max_tokens=300, temperature=0.15)
+
+                corrected_python_code = python_correction_response.choices[0].text.strip()
+                if not corrected_python_code:
+                    error_message = f'LLM did not return corrected Python code. Original error: {error_message}'
+                    return jsonify({'error': error_message, 'executed_query_text': executed_query_text, 'results': None, 'natural_language_response': None}), 500
+
+                python_code_generated = corrected_python_code
+                executed_query_text = python_code_generated
+                print(f"Attempting corrected Python code: {python_code_generated}")
+                results_df, error_message = execute_python_pandas_code(python_code_generated, current_uploaded_filepath, table_name_for_query)
+
         else:
             error_message = f"Unsupported agent_type: {agent_type}"
             # Return early as this is a fundamental configuration issue
@@ -595,10 +803,10 @@ def handle_query():
 
         # --- Common Result Processing & Summarization ---
         if error_message:
-            # This error is from the execution (or correction attempt) of SQL or R code
+            # This error is from the execution (or correction attempt) of SQL, R, or Python code
             return jsonify({'executed_query_text': executed_query_text, 'error': error_message, 'results': None, 'natural_language_response': None}), 400
 
-        # If we reach here, results_df should be populated from SQL or R execution
+        # If we reach here, results_df should be populated from SQL, R, or Python execution
         if results_df is not None:
             last_successful_df = results_df.copy()
             results_json = results_df.to_dict(orient='records')
@@ -619,7 +827,7 @@ def handle_query():
                 result_summary_for_prompt = f"The query returned {len(results_json)} rows. Here are the first 5:\n{pd.DataFrame(results_json[:5]).to_string()}\n...and {len(results_json)-5} more rows."
 
             summary_prompt_parts = [
-                f"Based on the user's question '{natural_language_query}', the executed query '{executed_query_text}', and the following query results, provide a concise natural language answer:",
+                f"Based on the user's question '{natural_language_query}', the executed {execution_descriptor} '{executed_query_text}', and the following query results, provide a concise natural language answer:",
                 result_summary_for_prompt,
                 "\nNatural Language Answer:"
             ]
