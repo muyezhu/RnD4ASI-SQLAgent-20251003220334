@@ -3,6 +3,7 @@ import os
 from dotenv import load_dotenv
 import pandas as pd
 import openai
+from asteval import Interpreter
 import duckdb
 import matplotlib
 matplotlib.use('Agg') # Use Agg backend for web server
@@ -251,6 +252,53 @@ def execute_r_script(r_code_string: str, rdata_file_path: str, target_object_nam
                  print(f"Warning: Could not delete temporary CSV file {temp_csv_path}: {e_clean_csv}")
 
 
+def execute_python_code(python_code_string: str, file_path: str) -> tuple[pd.DataFrame | None, str | None]:
+    """
+    Executes Python Pandas code against a data file (CSV or Parquet) using a safe interpreter.
+
+    Args:
+        python_code_string (str): The Python code (Pandas commands) to execute.
+        file_path (str): Full path to the data file.
+
+    Returns:
+        tuple: (pandas.DataFrame, None) if successful, or (None, str) if an error occurred.
+    """
+    if not file_path:
+        return None, "File path is missing."
+
+    file_ext = file_path.rsplit('.', 1)[1].lower()
+
+    try:
+        if file_ext == 'csv':
+            df = pd.read_csv(file_path)
+        elif file_ext == 'parquet':
+            df = pd.read_parquet(file_path)
+        else:
+            return None, f"Unsupported file type for Python (Pandas) execution: {file_ext}"
+
+        # Set up the safe interpreter
+        aeval = Interpreter()
+        # Expose only 'df' and 'pd' to the execution environment
+        aeval.symtable['df'] = df
+        aeval.symtable['pd'] = pd
+
+        # Evaluate the code
+        aeval.eval(python_code_string)
+
+        # The result is expected to be in the 'df' variable in the symbol table
+        result_df = aeval.symtable.get('df')
+
+        if not isinstance(result_df, pd.DataFrame):
+            return None, "The executed code did not result in a pandas DataFrame named 'df'."
+
+        return result_df, None
+
+    except FileNotFoundError:
+        return None, f"Data file not found: {file_path}"
+    except Exception as e:
+        return None, f"An error occurred during Python code execution: {str(e)}"
+
+
 @app.route('/')
 def index():
     return render_template('index.html')
@@ -440,7 +488,7 @@ def handle_query():
     # Prerequisite check for column metadata (common for both SQL and R, unless SQLite for SQL)
     # For R, column metadata is essential for the prompt.
     is_sqlite = current_uploaded_filename.rsplit('.', 1)[1].lower() == 'sqlite'
-    if not is_sqlite or agent_type == 'r_datatable': # For R, always need metadata. For SQL, need if not SQLite.
+    if not is_sqlite or agent_type in ['r_datatable', 'python_pandas']: # For R and Python, always need metadata. For SQL, need if not SQLite.
         if not metadata_for_prompt or not metadata_for_prompt.get('columns'):
             return jsonify({'error': 'Column metadata is missing or not provided. Please ensure metadata is processed or provided.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
 
@@ -587,6 +635,70 @@ def handle_query():
                 executed_query_text = r_code_generated
                 print(f"Attempting corrected R code: {r_code_generated}")
                 results_df, error_message = execute_r_script(r_code_generated, current_uploaded_filepath, table_name_for_query)
+
+        elif agent_type == 'python_pandas':
+            # --- Python Pandas Agent Logic ---
+            python_prompt_parts = [
+                "You are a Python programming assistant. Generate Python code using the `pandas` library to answer the user's question.",
+                "The data is loaded into a pandas DataFrame named `df`.",
+                "Columns in `df`:"
+            ]
+            for column in metadata_for_prompt['columns']:
+                python_prompt_parts.append(f"- {column['name']} (type: {column['type']})")
+
+            python_prompt_parts.extend([
+                f"\nUser Question: {natural_language_query}",
+                "Generate only the Python `pandas` code that performs the query on `df` and assigns the result back to `df`.",
+                "For example: df = df[df['some_column'] > 10]",
+                "Python pandas Code:"
+            ])
+            current_python_prompt = "\n".join(python_prompt_parts)
+
+            if openai.api_type == "azure":
+                response = openai.Completion.create(engine=deployment_name, prompt=current_python_prompt, max_tokens=200, temperature=0.1)
+            else:
+                response = openai.Completion.create(model="text-davinci-003", prompt=current_python_prompt, max_tokens=200, temperature=0.1)
+
+            python_code_generated = response.choices[0].text.strip()
+            executed_query_text = python_code_generated
+            if not python_code_generated:
+                error_message = 'LLM did not return Python code.'
+                return jsonify({'error': error_message, 'executed_query_text': executed_query_text, 'results': None, 'natural_language_response': None}), 500
+
+            results_df, error_message = execute_python_code(python_code_generated, current_uploaded_filepath)
+
+            if error_message: # Python execution failed, try to correct
+                print(f"Initial Python code failed: {python_code_generated}. Error: {error_message}. Attempting correction...")
+                python_correction_prompt_parts = [
+                    "The following Python pandas code resulted in an error. Please correct it.",
+                    "The data is in a pandas DataFrame named `df`.",
+                    f"Original Question: {natural_language_query}",
+                    "Columns in `df`:"
+                ]
+                for column in metadata_for_prompt['columns']:
+                    python_correction_prompt_parts.append(f"- {column['name']} (type: {column['type']})")
+
+                python_correction_prompt_parts.extend([
+                    f"Failed Python Code:\n{python_code_generated}",
+                    f"Error Message: {error_message}",
+                    "Corrected Python pandas Code (assign result back to df):"
+                ])
+                python_correction_prompt = "\n".join(python_correction_prompt_parts)
+
+                if openai.api_type == "azure":
+                    python_correction_response = openai.Completion.create(engine=deployment_name, prompt=python_correction_prompt, max_tokens=250, temperature=0.15)
+                else:
+                    python_correction_response = openai.Completion.create(model="text-davinci-003", prompt=python_correction_prompt, max_tokens=250, temperature=0.15)
+                
+                corrected_python_code = python_correction_response.choices[0].text.strip()
+                if not corrected_python_code:
+                    error_message = f'LLM did not return corrected Python code. Original error: {error_message}'
+                    return jsonify({'error': error_message, 'executed_query_text': executed_query_text, 'results': None, 'natural_language_response': None}), 500
+
+                python_code_generated = corrected_python_code
+                executed_query_text = python_code_generated
+                print(f"Attempting corrected Python code: {python_code_generated}")
+                results_df, error_message = execute_python_code(python_code_generated, current_uploaded_filepath)
 
         else:
             error_message = f"Unsupported agent_type: {agent_type}"
