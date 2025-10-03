@@ -1,10 +1,11 @@
-# Welcome to Your SQL Data Assistant!
+# Welcome to Your Data Analysis Assistant!
 
-Hello! This guide will help you use the SQL Data Assistant. Think of this tool as a helpful assistant that can look at your data and answer your questions about it in plain English.
+Hello! This guide will help you use the Data Analysis Assistant. Think of this tool as a helpful assistant that can look at your data and answer your questions about it in plain English, using SQL, R, or Python behind the scenes.
 
 **What this tool does:**
-*   Lets you upload your data files (like spreadsheets or simple databases).
+*   Lets you upload your data files (like spreadsheets, databases, or R data files).
 *   Understands your questions about your data when you type them in plain English.
+*   Converts your questions into SQL, R, or Python code automatically.
 *   Shows you the answers in English, as well as the data itself in a table.
 *   Can even create simple charts from your data!
 
@@ -161,6 +162,7 @@ You'll see a few key areas:
     *   `.csv` (Comma Separated Values - common for spreadsheets)
     *   `.parquet` (a modern, efficient data format)
     *   `.sqlite` (a simple database file)
+    *   `.rdata` or `.rda` (R data files)
 3.  After selecting a file, click the **"Upload Data"** button.
 4.  **Metadata Display:** Once uploaded, you'll see some "Metadata" information.
     *   **What is Metadata?** It's just information *about* your data. The assistant tries to guess your table's name (usually from the filename), its column names, and the type of data in each column (like Text, Number, etc.).
@@ -168,20 +170,28 @@ You'll see a few key areas:
 
 ### Step 5.3: Asking Questions (Natural Language Queries)
 
-1.  In the text box that says **"Ask a question about the loaded data..."**, type your question in plain English.
+1.  **Choose your analysis language:** Before asking a question, select which language you want the assistant to use:
+    *   **SQL (DuckDB)** - Best for standard database queries (filtering, grouping, aggregating)
+    *   **R (data.table)** - Great for statistical operations and complex data manipulations
+    *   **Python (Pandas)** - Ideal for data transformations and analysis with Python libraries
+    
+2.  In the text box that says **"Enter your query here..."**, type your question in plain English.
     *   Examples:
         *   "How many entries are there?"
         *   "What are the different categories in the 'product_type' column?"
         *   "Show me all data where 'city' is 'New York'."
         *   "What is the average value for 'sales_amount'?"
-2.  Click the **"Generate SQL & Get Answer"** button.
+        *   "Calculate the correlation between price and quantity"
+        *   "Show me the top 5 products by revenue"
+        
+3.  Click the **"Submit Query"** button.
 
 ### Step 5.4: Understanding the Response
 
 The assistant will reply in the "Chat History" area. You'll typically see:
 
 1.  **Natural Language Summary:** A plain English sentence or two answering your question. `[Screenshot: Chat history showing the natural language summary]`
-2.  **Generated SQL Query:** This is the special command the assistant wrote to find the answer in your data. You don't need to understand this, but it's there for those who are curious. `[Screenshot: Chat history showing the generated SQL query]`
+2.  **Generated Code:** This shows the SQL, R, or Python code the assistant wrote to find the answer in your data. You don't need to understand this, but it's there for those who are curious. `[Screenshot: Chat history showing the generated code]`
 3.  **Table Results:** A table showing the actual data rows that match your question. `[Screenshot: Chat history showing the tabular results]`
 
 ### Step 5.5: Visualizing Your Data (Plots)
@@ -207,8 +217,9 @@ If things aren't working as expected, here are a few common fixes:
     *   **Python Installed Correctly?:** Did you check "Add Python to PATH" during installation (for Windows)? Try closing and reopening VS Code.
     *   **Dependencies Installed?:** Did the `pip install -r requirements.txt` command complete without errors?
 *   **"File not uploading / Error on upload."**
-    *   **Supported Format?:** Is your file a `.csv`, `.parquet`, or `.sqlite` file?
+    *   **Supported Format?:** Is your file a `.csv`, `.parquet`, `.sqlite`, `.rdata`, or `.rda` file?
     *   **File Corrupted?:** The file itself might have issues. Try opening it in another program (like Excel for CSVs) to see if it's readable.
+    *   **R files:** For `.rdata` or `.rda` files, make sure R is installed on your system (see Prerequisites in README).
 *   **"The plot isn't showing or looks weird."**
     *   The current plotting feature is basic. It tries its best to guess a good chart. Some data is harder to visualize automatically. Try asking a question that results in simpler data.
 

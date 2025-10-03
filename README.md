@@ -1,24 +1,44 @@
-# Project Title
+# SQLAgent - Natural Language to Code for Data Analysis
 
-This project is a [brief description of the project].
+This project is a web application that converts natural language queries into executable code (SQL, R, or Python) to analyze structured data files. It supports multiple file formats and provides an intuitive interface for data exploration without requiring coding expertise.
 
 ## User Guide
 
 For detailed instructions on how to set up and use this application, especially if you have a non-coding background, please see our comprehensive [User Guide](./USER_GUIDE.md).
 
+## Features
+
+- **Multi-Language Code Generation**: Convert natural language queries to:
+  - SQL queries (executed via DuckDB)
+  - R code (using data.table package)
+  - Python code (using pandas library)
+- **Multiple File Format Support**: Upload and analyze:
+  - CSV files
+  - Parquet files
+  - SQLite databases
+  - R data files (.Rdata, .rda)
+- **Interactive Data Exploration**: 
+  - Natural language query interface
+  - Automatic code generation and execution
+  - Result visualization with data tables
+  - Basic plotting capabilities
+- **Error Correction**: Automatic retry with corrected code if initial execution fails
+
 ## Directory Structure
 
 - `app/`: Contains the main application code.
-  - `ui/`: Frontend components.
-  - `backend/`: Server-side logic and API endpoints.
-  - `data/`: Storage for uploaded user data and metadata.
-  - `models/`: Storage or configuration for ML models.
-  - `static/`: CSS, JavaScript, and images for the UI.
-  - `templates/`: HTML templates (if using a framework like Flask or Django).
+  - `backend/`: Flask server with code execution engines.
+  - `data/`: Storage for uploaded user data files.
+  - `static/`: CSS styles for the UI.
+  - `templates/`: HTML templates for the web interface.
 - `tests/`: Unit and integration tests.
-- `README.md`: This file, providing a basic project description.
-- `.gitignore`: Specifies intentionally untracked files that Git should ignore.
-- `requirements.txt`: Lists Python dependencies for the project.
+  - `test_app.py`: Tests for Flask routes and file uploads.
+  - `test_r_agent.py`: Tests for R code execution.
+  - `test_pandas_agent.py`: Tests for Python pandas execution.
+- `README.md`: This file, providing project overview.
+- `USER_GUIDE.md`: Detailed user instructions.
+- `requirements.txt`: Python dependencies.
+- `.gitignore`: Git ignore configuration.
 
 ## Prerequisites
 

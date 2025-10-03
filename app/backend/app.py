@@ -251,6 +251,122 @@ def execute_r_script(r_code_string: str, rdata_file_path: str, target_object_nam
                  print(f"Warning: Could not delete temporary CSV file {temp_csv_path}: {e_clean_csv}")
 
 
+def execute_pandas_code(pandas_code_string: str, file_path: str, file_type: str) -> tuple[pd.DataFrame | None, str | None]:
+    """
+    Executes Python Pandas code on a data file and returns the result as a Pandas DataFrame.
+
+    Args:
+        pandas_code_string (str): The Python Pandas code to execute on the dataframe.
+        file_path (str): Full path to the data file (CSV, Parquet, SQLite, Rdata).
+        file_type (str): The file extension/type (csv, parquet, sqlite, rdata, rda).
+
+    Returns:
+        tuple: (pandas.DataFrame, None) if successful, or (None, str) if an error occurred.
+    """
+    try:
+        # Load the data into a DataFrame based on file type
+        if file_type == 'csv':
+            df = pd.read_csv(file_path)
+        elif file_type == 'parquet':
+            df = pd.read_parquet(file_path)
+        elif file_type == 'sqlite':
+            # For SQLite, we need to get the table name - assume first table
+            con = duckdb.connect(database=file_path, read_only=True)
+            tables = con.execute("SHOW TABLES").fetchall()
+            if not tables:
+                return None, "No tables found in SQLite database"
+            table_name = tables[0][0]  # Use first table
+            df = con.execute(f"SELECT * FROM {table_name}").fetchdf()
+            con.close()
+        elif file_type in ['rdata', 'rda']:
+            # For R data files, we need to use R to extract the data
+            # Create a temporary CSV file to store the extracted data
+            import tempfile
+            temp_csv_fd, temp_csv_path = tempfile.mkstemp(suffix='.csv')
+            os.close(temp_csv_fd)
+            
+            try:
+                # R script to extract first data object to CSV
+                r_script = f"""
+                tryCatch({{
+                    load('{file_path.replace('\\', '/')}')
+                    obj_name <- ls()[1]
+                    data_obj <- get(obj_name)
+                    if (is.data.frame(data_obj) || inherits(data_obj, "data.table")) {{
+                        write.csv(data_obj, '{temp_csv_path.replace('\\', '/')}', row.names=FALSE)
+                    }} else {{
+                        stop("First object in Rdata is not a data.frame or data.table.")
+                    }}
+                }}, error = function(e) {{
+                    write(paste("R script error:", e$message), stderr())
+                    quit(save = "no", status = 1, runLast = FALSE)
+                }})
+                """
+                
+                process = subprocess.run(
+                    ['Rscript', '-'], 
+                    input=r_script, 
+                    text=True, 
+                    capture_output=True, 
+                    check=False
+                )
+                
+                if process.returncode != 0:
+                    return None, f"Failed to extract data from R file: {process.stderr}"
+                
+                df = pd.read_csv(temp_csv_path)
+            finally:
+                if os.path.exists(temp_csv_path):
+                    try:
+                        os.remove(temp_csv_path)
+                    except:
+                        pass
+        else:
+            return None, f"Unsupported file type: {file_type}"
+        
+        # Create a copy of the dataframe to avoid modifying the original
+        df_copy = df.copy()
+        
+        # Create a namespace for code execution
+        namespace = {
+            'pd': pd,
+            'np': __import__('numpy'),  # Import numpy directly
+            'df': df_copy,
+            'plt': plt,
+            'datetime': __import__('datetime'),
+            'json': json,
+            're': __import__('re'),
+            'math': __import__('math')
+        }
+        
+        # Execute the pandas code
+        # The code should either modify 'df' in place or assign result to 'result'
+        try:
+            exec(pandas_code_string, namespace)
+        except Exception as e:
+            return None, f"Error executing Pandas code: {str(e)}"
+        
+        # Check if 'result' exists in namespace, otherwise use 'df'
+        if 'result' in namespace:
+            if isinstance(namespace['result'], pd.DataFrame):
+                result_df = namespace['result']
+            else:
+                return None, "The Pandas code did not produce a DataFrame result. The 'result' variable must be a DataFrame, not a scalar or other type."
+        elif isinstance(namespace['df'], pd.DataFrame):
+            result_df = namespace['df']
+        else:
+            return None, "The Pandas code did not produce a DataFrame result. Ensure the code either modifies 'df' or assigns a DataFrame to 'result'."
+        
+        return result_df, None
+        
+    except FileNotFoundError:
+        return None, f"Data file not found: {file_path}"
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame(), None  # Return empty DataFrame for empty files
+    except Exception as e:
+        return None, f"An error occurred during Pandas code execution: {str(e)}"
+
+
 @app.route('/')
 def index():
     return render_template('index.html')
@@ -437,10 +553,10 @@ def handle_query():
     if not table_name_for_query:
         return jsonify({'error': 'Could not determine table name for query.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
 
-    # Prerequisite check for column metadata (common for both SQL and R, unless SQLite for SQL)
-    # For R, column metadata is essential for the prompt.
+    # Prerequisite check for column metadata (common for SQL, R, and Python, unless SQLite for SQL)
+    # For R and Python, column metadata is essential for the prompt.
     is_sqlite = current_uploaded_filename.rsplit('.', 1)[1].lower() == 'sqlite'
-    if not is_sqlite or agent_type == 'r_datatable': # For R, always need metadata. For SQL, need if not SQLite.
+    if not is_sqlite or agent_type in ['r_datatable', 'python_pandas']: # For R and Python, always need metadata. For SQL, need if not SQLite.
         if not metadata_for_prompt or not metadata_for_prompt.get('columns'):
             return jsonify({'error': 'Column metadata is missing or not provided. Please ensure metadata is processed or provided.', 'executed_query_text': None, 'results': None, 'natural_language_response': None}), 400
 
@@ -588,6 +704,79 @@ def handle_query():
                 print(f"Attempting corrected R code: {r_code_generated}")
                 results_df, error_message = execute_r_script(r_code_generated, current_uploaded_filepath, table_name_for_query)
 
+        elif agent_type == 'python_pandas':
+            # --- Python Pandas Agent Logic ---
+            # Prerequisite check for columns is already done above
+            
+            pandas_prompt_parts = [
+                "You are a Python programming assistant. Generate Python code using pandas to answer the user's question.",
+                "The data is loaded into a pandas DataFrame named `df`.",
+                f"DataFrame columns:"
+            ]
+            for column in metadata_for_prompt['columns']:
+                pandas_prompt_parts.append(f"- {column['name']} (type: {column['type']})")
+            
+            pandas_prompt_parts.extend([
+                f"\nUser Question: {natural_language_query}",
+                "Generate only the Python pandas code that performs the query on `df`.",
+                "You can either modify `df` in place or assign the result to a new variable called `result`.",
+                "Available imports: pd (pandas), np (numpy), plt (matplotlib.pyplot), datetime, json, re, math",
+                "Examples:",
+                "- df = df[df['column'] > 5]  # Filter and modify df",
+                "- result = df.groupby('category').sum()  # Create new result DataFrame",
+                "Python pandas Code:"
+            ])
+            current_pandas_prompt = "\n".join(pandas_prompt_parts)
+            
+            if openai.api_type == "azure":
+                response = openai.Completion.create(engine=deployment_name, prompt=current_pandas_prompt, max_tokens=200, temperature=0.1)
+            else:
+                response = openai.Completion.create(model="text-davinci-003", prompt=current_pandas_prompt, max_tokens=200, temperature=0.1)
+            
+            pandas_code_generated = response.choices[0].text.strip()
+            executed_query_text = pandas_code_generated
+            if not pandas_code_generated:
+                error_message = 'LLM did not return Python code.'
+                return jsonify({'error': error_message, 'executed_query_text': executed_query_text, 'results': None, 'natural_language_response': None}), 500
+            
+            # Get file type for the executor
+            file_type = current_uploaded_filename.rsplit('.', 1)[1].lower()
+            results_df, error_message = execute_pandas_code(pandas_code_generated, current_uploaded_filepath, file_type)
+            
+            if error_message:  # Pandas execution failed, try to correct
+                print(f"Initial Pandas code failed: {pandas_code_generated}. Error: {error_message}. Attempting correction...")
+                pandas_correction_prompt_parts = [
+                    "The following Python pandas code resulted in an error. Please correct it.",
+                    "The data is in a pandas DataFrame named `df`.",
+                    f"Original Question: {natural_language_query}",
+                    "DataFrame columns:"
+                ]
+                for column in metadata_for_prompt['columns']:
+                    pandas_correction_prompt_parts.append(f"- {column['name']} (type: {column['type']})")
+                
+                pandas_correction_prompt_parts.extend([
+                    f"Failed Python Code:\n{pandas_code_generated}",
+                    f"Error Message: {error_message}",
+                    "Available imports: pd (pandas), np (numpy), plt (matplotlib.pyplot), datetime, json, re, math",
+                    "Corrected Python pandas Code (modify df or assign to result):"
+                ])
+                pandas_correction_prompt = "\n".join(pandas_correction_prompt_parts)
+                
+                if openai.api_type == "azure":
+                    pandas_correction_response = openai.Completion.create(engine=deployment_name, prompt=pandas_correction_prompt, max_tokens=250, temperature=0.15)
+                else:
+                    pandas_correction_response = openai.Completion.create(model="text-davinci-003", prompt=pandas_correction_prompt, max_tokens=250, temperature=0.15)
+                
+                corrected_pandas_code = pandas_correction_response.choices[0].text.strip()
+                if not corrected_pandas_code:
+                    error_message = f'LLM did not return corrected Python code. Original error: {error_message}'
+                    return jsonify({'error': error_message, 'executed_query_text': executed_query_text, 'results': None, 'natural_language_response': None}), 500
+                
+                pandas_code_generated = corrected_pandas_code
+                executed_query_text = pandas_code_generated
+                print(f"Attempting corrected Pandas code: {pandas_code_generated}")
+                results_df, error_message = execute_pandas_code(pandas_code_generated, current_uploaded_filepath, file_type)
+        
         else:
             error_message = f"Unsupported agent_type: {agent_type}"
             # Return early as this is a fundamental configuration issue
